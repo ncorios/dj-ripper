@@ -17,35 +17,39 @@ python3 -m venv venv
 
 ## Run it
 
-Pass a playlist URL or a single track URL:
+Just run it and it walks you through it:
+
+```bash
+./venv/bin/python putz_djs.py
+```
+
+It asks for a URL (a playlist/set **or** a single track), then asks for an optional token — with instructions on screen for finding it. Leave the token blank to skip, and it tells you what you give up (160kbps).
+
+Files land in `downloads/`, and a `REPORT.md` is written next to it.
+
+**Already know what you want?** Skip the prompts by passing them:
 
 ```bash
 # a playlist / set
-./venv/bin/python putz_djs.py "https://soundcloud.com/someone/sets/whatever"
+./venv/bin/python putz_djs.py "https://soundcloud.com/someone/sets/whatever" --token "2-xxx..."
 
 # a single track
 ./venv/bin/python putz_djs.py "https://soundcloud.com/someone/some-track"
 ```
 
-Files land in `downloads/`, and a `REPORT.md` is written next to it.
-
 ## Get better quality (recommended)
 
-Without a token you're capped at 160kbps AAC. With a SoundCloud account you unlock the uploader's **original lossless files**, and with **Go+** you also get 256kbps AAC.
+Without a token you're capped at **160kbps AAC**. With a SoundCloud account you unlock the uploader's **original lossless files**, and with **Go+** you also get **256kbps AAC**.
 
-Grab your token:
+Finding your token:
 
 1. Log into soundcloud.com in a browser
-2. Open DevTools (`Cmd+Opt+I` / `F12`) → **Application** → **Cookies** → `https://soundcloud.com`
-3. Copy the **`oauth_token`** value
+2. Open DevTools (`Cmd+Opt+I` on mac, `F12` on windows) → **Application** → **Cookies** → `https://soundcloud.com`
+3. Copy the **`oauth_token`** value (looks like `2-123456-...`)
 
-Pass it with `--token`:
+Paste it at the prompt. Input is hidden as you type.
 
-```bash
-./venv/bin/python putz_djs.py "<url>" --token "2-xxxxxx-xxxxxxxxxx-xxxxxxxxxxxxx"
-```
-
-> **The token is never stored.** It's used for that run only — the script deliberately won't read it from a file or write it anywhere, because an `oauth_token` grants full access to your account. Don't commit it or paste it into chats, and log out of SoundCloud to revoke it.
+> **The token is never stored.** The script deliberately won't read it from a file or write it anywhere, because an `oauth_token` grants full access to your account. Pasting at the prompt also keeps it out of your shell history, which `--token` does not. Log out of SoundCloud to revoke it.
 
 ## Quality ladder
 
@@ -80,8 +84,8 @@ If SoundCloud rate-limits you mid-run, the script waits and retries on its own (
 ## Options
 
 ```
-<url>           required — a playlist/set URL or a single track URL
---token TOKEN    your oauth_token (never stored)
+<url>           a playlist/set URL or a single track URL (omit to be prompted)
+--token TOKEN    your oauth_token (never stored; prompted for if omitted)
 --out DIR        output folder (default: ./downloads)
 --pace SECONDS   delay between tracks (default 2) — raise this if you keep getting 403s
 --rounds N       retry rounds for rate-limited tracks (default 4)

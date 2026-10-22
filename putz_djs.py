@@ -15,6 +15,7 @@ never retried.
 """
 
 import argparse
+import getpass
 import json
 import re
 import subprocess
@@ -55,6 +56,51 @@ def load_token(cli_token):
 
 def auth_headers(token):
     return {"Authorization": f"OAuth {token}"} if token else {}
+
+
+# ---------------------------------------------------------------- prompts
+
+def prompt_url():
+    print("Paste a SoundCloud playlist/set URL, or a single track URL.\n")
+    while True:
+        try:
+            url = input("  url: ").strip().strip('"').strip("'")
+        except EOFError:
+            sys.exit("\nno url given")
+        if not url:
+            print("  ...required\n")
+        elif "soundcloud.com" not in url:
+            print("  ...that doesn't look like a SoundCloud URL\n")
+        else:
+            return url
+
+
+def prompt_token():
+    """Ask for an oauth_token, with instructions and the quality tradeoff."""
+    print()
+    print("-" * 62)
+    print("Optional: a SoundCloud token gets you much better audio.")
+    print("-" * 62)
+    print("  How to find it:")
+    print("    1. log into soundcloud.com in your browser")
+    print("    2. open DevTools        (Cmd+Opt+I on mac, F12 on windows)")
+    print("    3. Application  >  Cookies  >  https://soundcloud.com")
+    print("    4. copy the value of  oauth_token   (looks like 2-123456-...)")
+    print()
+    print("  with a token : ORIGINAL lossless files where the uploader allows it,")
+    print("                 otherwise AAC 256kbps if you have Go+")
+    print("  left blank   : AAC 160kbps only, and no original files")
+    print()
+    print("  Input is hidden as you paste, and the token is never saved to disk.")
+    print()
+    # getpass writes its prompt straight to the terminal, so make sure
+    # everything above has actually been flushed first or it prints out of order.
+    sys.stdout.flush()
+    try:
+        tok = getpass.getpass("  oauth_token (leave blank to skip -- files will be 160kbps): ").strip()
+    except EOFError:
+        return None
+    return tok or None
 
 
 # ---------------------------------------------------------------- input resolution
@@ -324,7 +370,9 @@ def main():
                '  %(prog)s "https://soundcloud.com/artist/some-track"\n',
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("url", help="SoundCloud playlist/set URL, or a single track URL")
+    ap.add_argument("url", nargs="?",
+                    help="SoundCloud playlist/set URL, or a single track URL "
+                         "(omit it and you'll be prompted)")
     ap.add_argument("--token", help="your SoundCloud oauth_token; never stored, used for this run only")
     ap.add_argument("--out", default=str(ROOT / "downloads"), help="output folder")
     ap.add_argument("--pace", type=float, default=2.0, help="seconds between tracks (default 2)")
@@ -333,25 +381,36 @@ def main():
     ap.add_argument("--limit", type=int, help="only process the first N tracks (handy for a test run)")
     args = ap.parse_args()
 
-    if "soundcloud.com" not in args.url:
+    print("=" * 62)
+    print("putz-djs")
+    print("=" * 62)
+    print()
+
+    # Run with no url and it walks you through it.
+    interactive = args.url is None
+    url = args.url or prompt_url()
+    if "soundcloud.com" not in url:
         sys.exit("That doesn't look like a SoundCloud URL.")
+
+    token = load_token(args.token)
+    if token is None and interactive:
+        token = prompt_token()
 
     out_dir = Path(args.out).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    token = load_token(args.token)
+    print()
     print("=" * 62)
-    print("putz-djs")
-    print("=" * 62)
-    print(f"  url      : {args.url}")
+    print(f"  url      : {url}")
     print(f"  output   : {out_dir}")
     if token:
-        print(f"  token    : ...{token[-6:]}  (Go+ 256k / originals unlocked)")
+        print(f"  token    : ...{token[-4:]}  (originals / Go+ 256k unlocked)")
     else:
-        print("  token    : none -- capped at AAC 160k, no originals")
+        print("  token    : none -- capped at AAC 160kbps, no original files")
+    print("=" * 62)
     print()
 
-    tracks, name, is_playlist = resolve_input(args.url, token)
+    tracks, name, is_playlist = resolve_input(url, token)
     if args.limit:
         tracks = tracks[: args.limit]
         print(f"  limited to first {len(tracks)} tracks")
