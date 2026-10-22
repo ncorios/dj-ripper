@@ -272,7 +272,19 @@ def download_one(track, idx, token, out_dir, numbered):
     """
     url = f"https://api-v2.soundcloud.com/tracks/{track['id']}"
     name = f"{idx:03d}. %(title)s.%(ext)s" if numbered else "%(title)s.%(ext)s"
+
+    # Record what actually hit disk. Postprocessing (notably embedding artwork
+    # into a container that won't take it, e.g. PNG into WAV) can throw after
+    # the audio is already downloaded -- without this the track gets reported
+    # as failed even though the file is sitting right there.
+    landed = []
+
+    def hook(d):
+        if d.get("status") == "finished" and d.get("filename"):
+            landed.append(Path(d["filename"]))
+
     opts = {
+        "progress_hooks": [hook],
         "outtmpl": str(out_dir / name),
         "format": FORMAT_LADDER,
         "quiet": True, "no_warnings": True, "noprogress": True,
@@ -287,14 +299,23 @@ def download_one(track, idx, token, out_dir, numbered):
     if token:
         opts["http_headers"] = auth_headers(token)
 
+    def salvage():
+        """Find the audio file on disk after a postprocessing failure."""
+        for p in reversed(landed):
+            if p.exists() and p.suffix.lower() in AUDIO_EXT:
+                return p
+            # Postprocessors may have renamed/remuxed it to another extension.
+            for alt in p.parent.glob(p.stem + ".*"):
+                if alt.suffix.lower() in AUDIO_EXT and alt.exists():
+                    return alt
+        return existing_numbered(out_dir, idx) if numbered else None
+
     def produced(info):
         for d in (info.get("requested_downloads") or []):
             p = d.get("filepath") or d.get("_filename")
             if p and Path(p).exists():
                 return Path(p)
-        if numbered:
-            return existing_numbered(out_dir, idx)
-        return None
+        return salvage()
 
     try:
         with YoutubeDL(opts) as ydl:
@@ -302,17 +323,35 @@ def download_one(track, idx, token, out_dir, numbered):
     except Exception:
         # Artwork embedding is fragile across wav/flac/m4a. If the audio
         # actually landed, treat the track as done rather than failing it.
-        if numbered:
-            got = existing_numbered(out_dir, idx)
-            if got:
-                return got, "unknown"
+        got = salvage()
+        if got:
+            return got, infer_quality(got)
         raise
 
     fmt = info.get("format_id") or "unknown"
     reqs = info.get("requested_downloads") or []
     if reqs and reqs[0].get("format_id"):
         fmt = reqs[0]["format_id"]
-    return produced(info), fmt
+    got = produced(info)
+    clean_thumbnail(got)
+    return got, fmt
+
+
+def clean_thumbnail(audio_path):
+    """Delete the sidecar image left behind when artwork embedding fails.
+
+    yt-dlp removes the thumbnail itself once it is embedded, but if embedding
+    is unsupported for the container the image stays next to the audio.
+    """
+    if not audio_path:
+        return
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        side = audio_path.with_suffix(ext)
+        if side.exists():
+            try:
+                side.unlink()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- report
@@ -379,6 +418,10 @@ def main():
     ap.add_argument("--rounds", type=int, default=4, help="retry rounds for rate-limited tracks (default 4)")
     ap.add_argument("--backoff", type=float, default=90.0, help="base backoff seconds, doubles each round")
     ap.add_argument("--limit", type=int, help="only process the first N tracks (handy for a test run)")
+    ap.add_argument("--no-numbers", action="store_true",
+                    help="name files by title only, with no NNN. playlist-position prefix. "
+                         "Use this when downloading several playlists into one folder, since "
+                         "their position numbers would otherwise collide.")
     args = ap.parse_args()
 
     print("=" * 62)
@@ -411,6 +454,7 @@ def main():
     print()
 
     tracks, name, is_playlist = resolve_input(url, token)
+    numbered = is_playlist and not args.no_numbers
     if args.limit:
         tracks = tracks[: args.limit]
         print(f"  limited to first {len(tracks)} tracks")
@@ -423,7 +467,7 @@ def main():
 
     # Pass 0: index everything, skip what is already on disk.
     for i, t in enumerate(tracks, start=1):
-        got = existing_numbered(out_dir, i) if is_playlist else None
+        got = existing_numbered(out_dir, i) if numbered else None
         if got:
             results[i] = {"idx": i, "title": t["title"] or got.stem,
                           "status": "ok", "format": infer_quality(got), "note": "already on disk"}
@@ -447,7 +491,7 @@ def main():
             label = (t["title"] or f"track {t['id']}")[:46]
             print(f"  [{idx:03d}] {label:<46}", end=" ", flush=True)
             try:
-                path, fmt = download_one(t, idx, token, out_dir, is_playlist)
+                path, fmt = download_one(t, idx, token, out_dir, numbered)
                 title = t["title"] or (path.stem if path else f"track {t['id']}")
                 results[idx] = {"idx": idx, "title": title,
                                 "status": "ok", "format": fmt, "note": ""}

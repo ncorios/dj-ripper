@@ -91,7 +91,13 @@ If SoundCloud rate-limits you mid-run, the script waits and retries on its own (
 --rounds N       retry rounds for rate-limited tracks (default 4)
 --backoff SECS   base backoff, doubles each round (default 90)
 --limit N        only do the first N tracks (good for a test run)
+--no-numbers     name files by title only, dropping the NNN. position prefix
 ```
+
+**Use `--no-numbers` when putting several playlists in one folder.** Playlist
+positions restart at `001.` for every playlist, so without it a second playlist
+collides with the first — and the skip-existing check would match those old files
+and silently skip almost everything.
 
 ## Notes
 
