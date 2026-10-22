@@ -20,3 +20,9 @@ __pycache__/
 *.pyc
 venv/
 .venv/
+
+# Local notes / future plans — not for the shared repo
+CLAUDE.md
+
+# Library database (if the web app gets built)
+library.db
