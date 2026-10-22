@@ -1,5 +1,4 @@
-# Your SoundCloud token — NEVER commit this
-token.txt
+# (the script never writes your token to disk — it's an argument only)
 
 # Downloaded audio — keep the music out of git
 downloads/

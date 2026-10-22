@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-putz-djs — download a SoundCloud playlist at the best quality SoundCloud will give you.
+putz-djs — download SoundCloud playlists or single tracks at the best quality
+SoundCloud will actually give you.
 
 Quality ladder (first available wins, per track):
     1. download        the uploader's ORIGINAL file (WAV/FLAC/AIFF) -- lossless
@@ -15,7 +16,6 @@ never retried.
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -28,10 +28,10 @@ try:
 except ImportError:
     sys.exit("yt-dlp is not installed.  Run:  pip install -r requirements.txt")
 
-DEFAULT_URL = "https://soundcloud.com/putz-800223900/sets/haus"
 ROOT = Path(__file__).resolve().parent
 FORMAT_LADDER = "download/hls_aac_256k/hls_aac_160k/hls_aac_96k/bestaudio"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+AUDIO_EXT = (".m4a", ".mp3", ".wav", ".flac", ".aiff", ".aif", ".opus", ".ogg")
 
 # Human-readable labels for the format ids in the ladder.
 QUALITY_LABEL = {
@@ -45,72 +45,102 @@ QUALITY_LABEL = {
 # ---------------------------------------------------------------- token
 
 def load_token(cli_token):
-    """Token precedence: --token, then $SC_OAUTH_TOKEN, then ./token.txt"""
-    if cli_token:
-        return cli_token.strip()
-    if os.environ.get("SC_OAUTH_TOKEN"):
-        return os.environ["SC_OAUTH_TOKEN"].strip()
-    f = ROOT / "token.txt"
-    if f.exists():
-        tok = f.read_text(encoding="utf-8").strip()
-        if tok:
-            return tok
-    return None
+    """Tokens are passed as an argument only.
+
+    Deliberately never read from or written to a file: an oauth_token grants
+    full access to the account, so it should not end up sitting on disk.
+    """
+    return cli_token.strip() if cli_token else None
 
 
 def auth_headers(token):
     return {"Authorization": f"OAuth {token}"} if token else {}
 
 
-# ---------------------------------------------------------------- tracklist
+# ---------------------------------------------------------------- input resolution
 
-def tracklist_from_page(url):
-    """Scrape the public playlist page.
+def _api_info(url, token):
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    if token:
+        opts["http_headers"] = auth_headers(token)
+    with YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=False)
 
-    SoundCloud throttles the /sets/ API endpoint hard, but the plain web page
-    keeps serving, and it embeds the whole tracklist in window.__sc_hydration.
-    This is what makes the tool survive a 403 on the playlist API.
+
+def _scrape(url):
+    """Read the tracklist straight off the public web page.
+
+    SoundCloud throttles its API endpoints hard, but the plain web page keeps
+    serving and embeds what we need in window.__sc_hydration. This is what lets
+    the tool survive a 403 on the playlist API.
+    Returns (tracks, name, is_playlist).
     """
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
     m = re.search(r"window\.__sc_hydration\s*=\s*(\[.*?\]);", html, re.S)
     if not m:
-        sys.exit("Could not find the tracklist in the page. Is the URL a public playlist?")
-    for item in json.loads(m.group(1)):
-        data = item.get("data")
-        if isinstance(data, dict) and data.get("kind") == "playlist":
+        sys.exit("Could not read the page. Is the URL a public SoundCloud track or playlist?")
+    blob = json.loads(m.group(1))
+
+    # A set/playlist page.
+    for item in blob:
+        d = item.get("data")
+        if isinstance(d, dict) and d.get("kind") in ("playlist", "system-playlist"):
             tracks = [
                 {"id": str(t.get("id")), "title": (t.get("title") or "").strip()}
-                for t in data.get("tracks", [])
-                if t.get("id")
+                for t in d.get("tracks", []) if t.get("id")
             ]
-            return tracks, (data.get("title") or "playlist").strip()
-    sys.exit("No playlist found in the page data.")
+            if tracks:
+                return tracks, (d.get("title") or "playlist").strip(), True
+
+    # A single track page.
+    for item in blob:
+        d = item.get("data")
+        if isinstance(d, dict) and d.get("kind") == "sound" and d.get("id"):
+            title = (d.get("title") or "").strip()
+            user = ((d.get("user") or {}).get("username") or "").strip()
+            full = f"{user} - {title}" if user and title else (title or f"track {d['id']}")
+            return [{"id": str(d["id"]), "title": full}], full, False
+
+    sys.exit("No track or playlist found on that page.")
 
 
-def tracklist_from_api(url, token):
-    opts = {
-        "quiet": True, "no_warnings": True,
-        "extract_flat": True, "skip_download": True,
-    }
-    if token:
-        opts["http_headers"] = auth_headers(token)
-    with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-    entries = [e for e in (info.get("entries") or []) if e]
-    tracks = [
-        {"id": str(e.get("id")), "title": (e.get("title") or "").strip()}
-        for e in entries if e.get("id")
-    ]
-    return tracks, (info.get("title") or "playlist").strip()
+def resolve_input(url, token):
+    """Figure out whether the URL is a playlist/set/profile or a single track.
+
+    Returns (tracks, name, is_playlist).
+    """
+    try:
+        info = _api_info(url, token)
+        if info.get("_type") == "playlist" or info.get("entries"):
+            entries = [e for e in (info.get("entries") or []) if e and e.get("id")]
+            tracks = [
+                {"id": str(e["id"]), "title": (e.get("title") or "").strip()}
+                for e in entries
+            ]
+            if tracks:
+                print(f"  playlist via API: {len(tracks)} tracks")
+                return tracks, (info.get("title") or "playlist").strip(), True
+        elif info.get("id"):
+            title = (info.get("title") or "").strip()
+            up = (info.get("uploader") or "").strip()
+            full = f"{up} - {title}" if up and title else (title or f"track {info['id']}")
+            print("  single track via API")
+            return [{"id": str(info["id"]), "title": full}], full, False
+    except Exception as exc:
+        print(f"  API unavailable ({exc.__class__.__name__}) -- falling back to page scrape")
+
+    tracks, name, is_playlist = _scrape(url)
+    print(f"  via page scrape: {len(tracks)} track(s)")
+    return tracks, name, is_playlist
 
 
 def fill_titles(tracks, token):
     """Look up real titles in bulk from api-v2.
 
     SoundCloud's playlist listing returns bare track ids with no titles, so
-    without this step a failed or DRM-flagged track would only ever be named
-    by its numeric id in the report. Titles come back 50 at a time.
+    without this a failed or DRM-flagged track would only ever be named by its
+    numeric id in the report. Titles come back 50 at a time.
     """
     missing = [t for t in tracks if not t["title"]]
     if not missing:
@@ -140,20 +170,6 @@ def fill_titles(tracks, token):
         print(f"  resolved {found} track titles")
 
 
-def get_tracklist(url, token):
-    """Try the playlist API, fall back to scraping the page."""
-    try:
-        tracks, title = tracklist_from_api(url, token)
-        if tracks:
-            print(f"  tracklist via API: {len(tracks)} tracks")
-            return tracks, title
-    except Exception as exc:
-        print(f"  playlist API unavailable ({exc.__class__.__name__}) -- using page scrape")
-    tracks, title = tracklist_from_page(url)
-    print(f"  tracklist via page scrape: {len(tracks)} tracks")
-    return tracks, title
-
-
 # ---------------------------------------------------------------- errors
 
 def classify(msg):
@@ -170,10 +186,10 @@ def classify(msg):
 
 # ---------------------------------------------------------------- download
 
-def existing_file(out_dir, idx):
-    """Return an already-downloaded audio file for this index, if any."""
+def existing_numbered(out_dir, idx):
+    """An already-downloaded audio file for this playlist index, if any."""
     for p in sorted(out_dir.glob(f"{idx:03d}. *")):
-        if p.suffix.lower() in (".m4a", ".mp3", ".wav", ".flac", ".aiff", ".aif", ".opus", ".ogg"):
+        if p.suffix.lower() in AUDIO_EXT:
             return p
     return None
 
@@ -195,14 +211,13 @@ def infer_quality(path):
         kbps = int(out) / 1000
     except Exception:
         return "unknown"
-    # Nearest rung of the ladder.
     for fmt, target in (("hls_aac_256k", 256), ("hls_aac_160k", 160), ("hls_aac_96k", 96)):
         if abs(kbps - target) <= 40:
             return fmt
     return "unknown"
 
 
-def download_one(track, idx, token, out_dir):
+def download_one(track, idx, token, out_dir, numbered):
     """Download a single track. Returns (path, format_id).
 
     Tracks are fetched by their api-v2 track URL rather than through the
@@ -210,8 +225,9 @@ def download_one(track, idx, token, out_dir):
     individual track endpoints do.
     """
     url = f"https://api-v2.soundcloud.com/tracks/{track['id']}"
+    name = f"{idx:03d}. %(title)s.%(ext)s" if numbered else "%(title)s.%(ext)s"
     opts = {
-        "outtmpl": str(out_dir / f"{idx:03d}. %(title)s.%(ext)s"),
+        "outtmpl": str(out_dir / name),
         "format": FORMAT_LADDER,
         "quiet": True, "no_warnings": True, "noprogress": True,
         "overwrites": False,
@@ -225,27 +241,37 @@ def download_one(track, idx, token, out_dir):
     if token:
         opts["http_headers"] = auth_headers(token)
 
+    def produced(info):
+        for d in (info.get("requested_downloads") or []):
+            p = d.get("filepath") or d.get("_filename")
+            if p and Path(p).exists():
+                return Path(p)
+        if numbered:
+            return existing_numbered(out_dir, idx)
+        return None
+
     try:
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
     except Exception:
         # Artwork embedding is fragile across wav/flac/m4a. If the audio
         # actually landed, treat the track as done rather than failing it.
-        got = existing_file(out_dir, idx)
-        if got:
-            return got, "unknown"
+        if numbered:
+            got = existing_numbered(out_dir, idx)
+            if got:
+                return got, "unknown"
         raise
 
     fmt = info.get("format_id") or "unknown"
     reqs = info.get("requested_downloads") or []
     if reqs and reqs[0].get("format_id"):
         fmt = reqs[0]["format_id"]
-    return existing_file(out_dir, idx), fmt
+    return produced(info), fmt
 
 
 # ---------------------------------------------------------------- report
 
-def write_report(path, playlist, results, total):
+def write_report(path, name, results, total):
     done = [r for r in results if r["status"] == "ok"]
     drm = [r for r in results if r["status"] == "drm"]
     gone = [r for r in results if r["status"] == "unavailable"]
@@ -255,12 +281,10 @@ def write_report(path, playlist, results, total):
     for r in done:
         by_q[r["format"]] = by_q.get(r["format"], 0) + 1
 
-    L = []
-    L.append(f"# {playlist} -- download report\n")
-    L.append(f"_{time.strftime('%Y-%m-%d %H:%M')}_\n")
-    L.append(f"**{len(done)} of {total} tracks downloaded.**\n")
-
-    L.append("## Quality breakdown\n")
+    L = [f"# {name} -- download report\n",
+         f"_{time.strftime('%Y-%m-%d %H:%M')}_\n",
+         f"**{len(done)} of {total} tracks downloaded.**\n",
+         "## Quality breakdown\n"]
     for fmt, n in sorted(by_q.items(), key=lambda kv: -kv[1]):
         L.append(f"- {QUALITY_LABEL.get(fmt, fmt)}: {n}")
     L.append("")
@@ -287,22 +311,30 @@ def write_report(path, playlist, results, total):
     for r in done:
         L.append(f"- `{r['idx']:03d}` {r['title']} -- {QUALITY_LABEL.get(r['format'], r['format'])}")
     L.append("")
-
     path.write_text("\n".join(L), encoding="utf-8")
 
 
 # ---------------------------------------------------------------- main
 
 def main():
-    ap = argparse.ArgumentParser(description="Download a SoundCloud playlist at the best available quality.")
-    ap.add_argument("url", nargs="?", default=DEFAULT_URL, help="playlist URL")
-    ap.add_argument("--token", help="SoundCloud oauth_token (or set SC_OAUTH_TOKEN, or token.txt)")
+    ap = argparse.ArgumentParser(
+        description="Download a SoundCloud playlist or single track at the best available quality.",
+        epilog='Examples:\n'
+               '  %(prog)s "https://soundcloud.com/artist/sets/my-playlist"\n'
+               '  %(prog)s "https://soundcloud.com/artist/some-track"\n',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("url", help="SoundCloud playlist/set URL, or a single track URL")
+    ap.add_argument("--token", help="your SoundCloud oauth_token; never stored, used for this run only")
     ap.add_argument("--out", default=str(ROOT / "downloads"), help="output folder")
     ap.add_argument("--pace", type=float, default=2.0, help="seconds between tracks (default 2)")
     ap.add_argument("--rounds", type=int, default=4, help="retry rounds for rate-limited tracks (default 4)")
     ap.add_argument("--backoff", type=float, default=90.0, help="base backoff seconds, doubles each round")
     ap.add_argument("--limit", type=int, help="only process the first N tracks (handy for a test run)")
     args = ap.parse_args()
+
+    if "soundcloud.com" not in args.url:
+        sys.exit("That doesn't look like a SoundCloud URL.")
 
     out_dir = Path(args.out).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -311,7 +343,7 @@ def main():
     print("=" * 62)
     print("putz-djs")
     print("=" * 62)
-    print(f"  playlist : {args.url}")
+    print(f"  url      : {args.url}")
     print(f"  output   : {out_dir}")
     if token:
         print(f"  token    : ...{token[-6:]}  (Go+ 256k / originals unlocked)")
@@ -319,7 +351,7 @@ def main():
         print("  token    : none -- capped at AAC 160k, no originals")
     print()
 
-    tracks, playlist = get_tracklist(args.url, token)
+    tracks, name, is_playlist = resolve_input(args.url, token)
     if args.limit:
         tracks = tracks[: args.limit]
         print(f"  limited to first {len(tracks)} tracks")
@@ -332,7 +364,7 @@ def main():
 
     # Pass 0: index everything, skip what is already on disk.
     for i, t in enumerate(tracks, start=1):
-        got = existing_file(out_dir, i)
+        got = existing_numbered(out_dir, i) if is_playlist else None
         if got:
             results[i] = {"idx": i, "title": t["title"] or got.stem,
                           "status": "ok", "format": infer_quality(got), "note": "already on disk"}
@@ -356,10 +388,9 @@ def main():
             label = (t["title"] or f"track {t['id']}")[:46]
             print(f"  [{idx:03d}] {label:<46}", end=" ", flush=True)
             try:
-                path, fmt = download_one(t, idx, token, out_dir)
-                if path is None:
-                    raise RuntimeError("no output file produced")
-                results[idx] = {"idx": idx, "title": t["title"] or path.stem,
+                path, fmt = download_one(t, idx, token, out_dir, is_playlist)
+                title = t["title"] or (path.stem if path else f"track {t['id']}")
+                results[idx] = {"idx": idx, "title": title,
                                 "status": "ok", "format": fmt, "note": ""}
                 print(f"OK  {QUALITY_LABEL.get(fmt, fmt)}")
             except Exception as exc:
@@ -387,7 +418,7 @@ def main():
 
     ordered = [results[k] for k in sorted(results)]
     report = out_dir.parent / "REPORT.md"
-    write_report(report, playlist, ordered, total)
+    write_report(report, name, ordered, total)
 
     ok = [r for r in ordered if r["status"] == "ok"]
     drm = [r for r in ordered if r["status"] == "drm"]
@@ -396,10 +427,12 @@ def main():
 
     print("\n" + "=" * 62)
     print(f"  downloaded          {len(ok):>3} / {total}")
-    print(f"  DRM (hard flag)     {len(drm):>3}   never downloadable")
+    if drm:
+        print(f"  DRM (hard flag)     {len(drm):>3}   never downloadable")
     if gone:
         print(f"  deleted/private     {len(gone):>3}")
-    print(f"  retryable           {len(retry):>3}   re-run to pick these up")
+    if retry:
+        print(f"  retryable           {len(retry):>3}   re-run to pick these up")
     print("=" * 62)
     q = {}
     for r in ok:
